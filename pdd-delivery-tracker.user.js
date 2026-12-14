@@ -1,0 +1,357 @@
+// ==UserScript==
+// @name         핀둬둬 배송 정리
+// @namespace    somo.pdd.delivery
+// @version      1.2
+// @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
+// @match        https://mobile.yangkeduo.com/orders.html*
+// @match        https://mobile.pinduoduo.com/orders.html*
+// @run-at       document-start
+// @grant        none
+// @updateURL    https://raw.githubusercontent.com/softly320/pdd-delivery-tracker/main/pdd-delivery-tracker.user.js
+// @downloadURL  https://raw.githubusercontent.com/softly320/pdd-delivery-tracker/main/pdd-delivery-tracker.user.js
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ===== 설정 =====
+  const DAYS = 60;            // 최근 며칠 주문까지 볼지
+  const CACHE_MIN = 30;       // 배송조회 결과를 몇 분 동안 재사용할지
+  const DELAY_MS = 500;       // 배송조회 사이 대기 시간(너무 빠르면 막힐 수 있음)
+
+  const STAGES = [
+    { name: '발송 대기', desc: '판매자가 아직 안 보냄', color: '#9e9e9e' },
+    { name: '중국 내 배송중', desc: '배송대행 창고로 가는 중', color: '#ff9800' },
+    { name: '창고 입고', desc: '창고 도착, 아직 작업 전', color: '#fbc02d' },
+    { name: '합포장 처리 중', desc: '창고에서 묶음 작업 중', color: '#cddc39' },
+    { name: '패킹·출고', desc: '한국행 포장 완료', color: '#8bc34a' },
+    { name: '통관항 이동', desc: '중국 항구로 이동·출항 준비', color: '#26a69a' },
+    { name: '한국 도착 이후', desc: '한국 통관·국내 택배', color: '#1e88e5' },
+    { name: '수령 완료', desc: '받은 주문', color: '#7e57c2' },
+  ];
+
+  const ORDERS = new Map();
+  const CACHE_KEY = 'pddDeliveryCache_v3';
+  const S = { WAIT: 0, CN: 1, WH: 2, PROC: 3, PACK: 4, PORT: 5, KR: 6, DONE: 7 };
+  let cache = {};
+  try { cache = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}'); } catch (e) {}
+  const saveCache = () => { try { localStorage.setItem(CACHE_KEY, JSON.stringify(cache)); } catch (e) {} };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  // ===== 주문 데이터 모으기 =====
+  const g = (o, ...ks) => { for (const k of ks) { if (o && o[k] != null && o[k] !== '') return o[k]; } return undefined; };
+  function norm(o) {
+    const goods = g(o, 'orderGoods', 'order_goods') || [];
+    const g0 = goods[0] || {};
+    return {
+      sn: g(o, 'orderSn', 'order_sn'),
+      prompt: String(g(o, 'orderStatusPrompt', 'order_status_prompt') || ''),
+      tn: String(g(o, 'trackingNumber', 'tracking_number') || ''),
+      sid: String(g(o, 'shippingId', 'shipping_id') || ''),
+      gid: String(g(g0, 'goodsId', 'goods_id') || ''),
+      name: String(g(g0, 'goodsName', 'goods_name') || ''),
+      spec: String(g(g0, 'spec') || ''),
+      thumb: String(g(g0, 'thumbUrl', 'thumb_url', 'hdThumbUrl', 'hd_thumb_url') || ''),
+      more: Math.max(0, goods.length - 1),
+      time: Number(g(o, 'orderTime', 'order_time') || 0),
+    };
+  }
+  function addOrders(list) {
+    if (!Array.isArray(list)) return;
+    list.flat(3).forEach((o) => {
+      if (!o || typeof o !== 'object') return;
+      const n = norm(o);
+      if (n.sn) ORDERS.set(n.sn, Object.assign(ORDERS.get(n.sn) || {}, n));
+    });
+    updateFab();
+    // 패널이 열려 있으면 새로 들어온 주문도 바로 표시하고 조회
+    if (panel) {
+      render();
+      clearTimeout(autoTimer);
+      autoTimer = setTimeout(() => { if (panel && !running) runCheck(false); }, 1500);
+    }
+  }
+  let autoTimer = null;
+
+  // 페이지가 주문목록을 더 불러올 때 같이 받아두기
+  const oOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, u) {
+    if (/order_list/.test(String(u))) {
+      this.addEventListener('load', function () {
+        try { addOrders(JSON.parse(this.responseText).orders); } catch (e) {}
+      });
+    }
+    return oOpen.apply(this, arguments);
+  };
+  const oFetch = window.fetch;
+  window.fetch = function (u) {
+    const p = oFetch.apply(this, arguments);
+    if (/order_list/.test(String(u && u.url ? u.url : u))) {
+      p.then((r) => r.clone().json()).then((j) => addOrders(j.orders)).catch(() => {});
+    }
+    return p;
+  };
+
+  function readInitial() {
+    try {
+      const s = window.rawData && window.rawData.ordersStore;
+      if (s) { addOrders(s.initOdersList); addOrders(s.orders); addOrders(s.currentList); }
+    } catch (e) {}
+  }
+
+  // ===== 배송조회 =====
+  function parseRawData(html) {
+    const i = html.indexOf('window.rawData=');
+    if (i < 0) throw new Error('배송 데이터를 찾지 못함');
+    const s = html.indexOf('{', i);
+    let d = 0, j = s;
+    for (; j < html.length; j++) {
+      const c = html[j];
+      if (c === '"') { j++; while (j < html.length && html[j] !== '"') { if (html[j] === '\\') j++; j++; } continue; }
+      if (c === '{') d++;
+      else if (c === '}') { d--; if (!d) break; }
+    }
+    return JSON.parse(html.slice(s, j + 1));
+  }
+  async function fetchTraces(o) {
+    const u = `/goods_express.html?tracking_number=${encodeURIComponent(o.tn)}&shipping_id=${encodeURIComponent(o.sid)}&order_sn=${encodeURIComponent(o.sn)}&goods_id=${encodeURIComponent(o.gid)}`;
+    const html = await oFetch.call(window, u, { credentials: 'include' }).then((r) => r.text());
+    const sh = (((parseRawData(html) || {}).store || {}).traceData || {}).shipping || {};
+    let traces = Array.isArray(sh.traces) ? sh.traces.slice() : [];
+    if (Array.isArray(sh.transferTraces)) traces = sh.transferTraces.filter((t) => t && t.info).concat(traces);
+    return { traces, ship: sh.shippingName || '', tn: sh.trackingNumber || o.tn };
+  }
+
+  const RE = {
+    kr: /到达韩国|抵达韩国|韩国(清关|派送|配送|签收)|入境清关|进口清关|한국\s*(도착|입항|통관)|입항|수입\s*통관|국내\s*(택배|배송)|배송\s*출발|배송\s*완료|배달\s*완료|대한통운|롯데택배|한진택배|우체국\s*택배|로젠택배/,
+    port: /清关口岸|出口清关|中国清关|通关口岸|出港|离港|起飞|装船|开船|航班|통관항|출항|(?<!우)선적|수출\s*통관/,
+    pack: /出库|准备发往韩国|集包完成|已打包|출고|패킹/,
+    wh: /集运仓|已入库|물류센터/,
+  };
+  // 창고 구간 상태 코드 (배송조회 데이터의 status 값)
+  const CODE = { SIGN: S.WH, INBOUND: S.WH, UNPACKING: S.PROC, FORWARD_PACK_OUT: S.PACK };
+  function classify(traces) {
+    let st = S.CN;
+    for (const t of traces) {
+      const s = String(t.info || '');
+      const seg = Number(t.segmentType || 0);
+      const code = String(t.status || '');
+      if (RE.kr.test(s) || seg >= 4) { st = Math.max(st, S.KR); continue; }
+      if (seg === 1) continue; // 중국 국내 택배 구간
+      // 창고 상태 코드가 있으면 문구보다 코드를 먼저 믿기
+      if (CODE[code] != null) { st = Math.max(st, CODE[code]); continue; }
+      if (seg === 3 || RE.port.test(s)) { st = Math.max(st, S.PORT); continue; }
+      if (RE.pack.test(s)) st = Math.max(st, S.PACK);
+      else if (/처리\s*중/.test(s)) st = Math.max(st, S.PROC);
+      else if (RE.wh.test(s)) st = Math.max(st, S.WH);
+    }
+    return st;
+  }
+  function baseStage(o) {
+    const p = o.prompt;
+    if (/refund|cancel|退款|取消|关闭|closed|to pay|待付款/i.test(p)) return -1;
+    if (/review|评价|complete|完成|交易成功|已签收|已收货|received/i.test(p)) return S.DONE;
+    if (!o.tn) return S.WAIT;
+    return null;
+  }
+  const shortInfo = (s) => { s = String(s || ''); const k = s.split('|')[0].trim(); return /[가-힣]/.test(k) ? k : s; };
+
+  // ===== 화면 =====
+  let fab, panel, running = false, filter = null;
+  const css = `
+  #pddt-fab{position:fixed;left:16px;bottom:20px;z-index:2147483646;background:#e02e24;color:#fff;border:none;border-radius:24px;padding:12px 18px;font:600 15px/1 sans-serif;box-shadow:0 4px 14px rgba(0,0,0,.25);cursor:pointer}
+  #pddt-panel{position:fixed;top:0;right:0;bottom:0;width:min(760px,96vw);z-index:2147483647;background:#f6f6f6;box-shadow:-6px 0 24px rgba(0,0,0,.2);display:flex;flex-direction:column;font:14px/1.45 -apple-system,'Malgun Gothic',sans-serif;color:#222}
+  #pddt-panel *{box-sizing:border-box}
+  .pddt-head{background:#fff;padding:14px 16px 10px;border-bottom:1px solid #eee}
+  .pddt-title{display:flex;align-items:center;gap:8px;font-size:18px;font-weight:700}
+  .pddt-title .x{margin-left:auto;border:none;background:none;font-size:22px;cursor:pointer;color:#666}
+  .pddt-btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+  .pddt-btns button{border:1px solid #ddd;background:#fff;border-radius:8px;padding:7px 12px;font-size:13px;cursor:pointer}
+  .pddt-btns button.main{background:#e02e24;color:#fff;border-color:#e02e24}
+  .pddt-btns button:disabled{opacity:.5;cursor:default}
+  .pddt-msg{margin-top:8px;font-size:12px;color:#777;min-height:16px}
+  .pddt-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .pddt-chip{border:1px solid #ddd;background:#fff;border-radius:16px;padding:4px 10px;font-size:12px;cursor:pointer;display:flex;align-items:center;gap:5px}
+  .pddt-chip.on{border-color:#222;background:#222;color:#fff}
+  .pddt-dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .pddt-body{flex:1;overflow:auto;padding:10px 12px 40px}
+  .pddt-group{margin:8px 0 14px}
+  .pddt-gh{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px;margin:4px 2px 6px}
+  .pddt-gh small{font-weight:400;color:#888;font-size:12px}
+  .pddt-row{display:flex;gap:10px;background:#fff;border-radius:10px;padding:10px;margin-bottom:6px;align-items:flex-start;border-left:4px solid #ccc}
+  .pddt-row img{width:52px;height:52px;object-fit:cover;border-radius:6px;flex:none;background:#eee}
+  .pddt-main{flex:1;min-width:0}
+  .pddt-name{font-weight:600;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .pddt-spec{color:#999;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pddt-last{margin-top:4px;font-size:12.5px;color:#444}
+  .pddt-time{font-size:11.5px;color:#999}
+  .pddt-link{flex:none;font-size:12px;color:#e02e24;text-decoration:none;white-space:nowrap;padding-top:2px}
+  .pddt-box{background:#fff;border:2px dashed #ccc;border-radius:12px;padding:10px 10px 4px;margin-bottom:8px}
+  .pddt-box .pddt-row{background:#fafafa;margin-top:6px}
+  .pddt-bh{font-weight:700;font-size:14px}
+  .pddt-bh small{font-weight:400;color:#888;font-size:12px}
+  .pddt-empty{color:#999;text-align:center;padding:40px 0}
+  `;
+
+  function ensureUI() {
+    if (fab || !document.body) return;
+    const st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
+    fab = document.createElement('button'); fab.id = 'pddt-fab';
+    fab.onclick = openPanel;
+    document.body.appendChild(fab);
+    updateFab();
+  }
+  function recentOrders() {
+    const cut = Date.now() / 1000 - DAYS * 86400;
+    return [...ORDERS.values()].filter((o) => !o.time || o.time >= cut);
+  }
+  function updateFab() {
+    if (!fab) return;
+    const n = recentOrders().filter((o) => baseStage(o) !== -1).length;
+    fab.textContent = `📦 배송 정리${n ? ` (${n})` : ''}`;
+  }
+
+  function stageOf(o) {
+    const b = baseStage(o);
+    if (b !== null) return { stage: b };
+    const c = cache[o.sn];
+    return c ? c : { stage: null };
+  }
+
+  function openPanel() {
+    if (panel) { panel.remove(); panel = null; return; }
+    panel = document.createElement('div'); panel.id = 'pddt-panel';
+    panel.innerHTML = `
+      <div class="pddt-head">
+        <div class="pddt-title">📦 핀둬둬 배송 정리 <button class="x" title="닫기">✕</button></div>
+        <div class="pddt-btns">
+          <button class="main" data-a="check">배송 조회하기</button>
+          <button data-a="load">주문 모두 불러오기</button>
+          <button data-a="refresh">새로 조회(캐시 무시)</button>
+        </div>
+        <div class="pddt-msg"></div>
+        <div class="pddt-chips"></div>
+      </div>
+      <div class="pddt-body"></div>`;
+    document.body.appendChild(panel);
+    panel.querySelector('.x').onclick = openPanel;
+    panel.querySelector('[data-a=check]').onclick = () => runCheck(false);
+    panel.querySelector('[data-a=refresh]').onclick = () => runCheck(true);
+    panel.querySelector('[data-a=load]').onclick = loadAll;
+    render();
+    runCheck(false);
+  }
+  function msg(t) { if (panel) panel.querySelector('.pddt-msg').textContent = t; }
+  function setBusy(b) { running = b; if (panel) panel.querySelectorAll('.pddt-btns button').forEach((x) => (x.disabled = b)); }
+
+  async function loadAll() {
+    if (running) return;
+    setBusy(true);
+    const cut = Date.now() / 1000 - DAYS * 86400;
+    let prev = -1, same = 0;
+    while (same < 4) {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      await sleep(1300);
+      const n = ORDERS.size;
+      msg(`주문 불러오는 중… ${n}건`);
+      const oldest = Math.min(...[...ORDERS.values()].map((o) => o.time || Infinity));
+      if (oldest < cut) break;
+      if (n === prev) same++; else { same = 0; prev = n; }
+    }
+    window.scrollTo(0, 0);
+    setBusy(false);
+    msg(`주문 ${ORDERS.size}건 불러옴`);
+    await runCheck(false);
+  }
+
+  async function runCheck(force) {
+    if (running) return;
+    setBusy(true);
+    const now = Date.now();
+    const todo = recentOrders().filter((o) => baseStage(o) === null && (force || !cache[o.sn] || now - cache[o.sn].ts > CACHE_MIN * 60000 || cache[o.sn].tn !== o.tn));
+    let i = 0, fail = 0;
+    for (const o of todo) {
+      i++;
+      msg(`배송 조회 중… ${i}/${todo.length}`);
+      try {
+        const r = await fetchTraces(o);
+        const t0 = r.traces[0] || {};
+        cache[o.sn] = { stage: classify(r.traces), last: shortInfo(t0.info), lastTime: t0.time || '', ship: r.ship, ctn: r.tn, tn: o.tn, ts: Date.now() };
+      } catch (e) { fail++; }
+      saveCache();
+      render();
+      await sleep(DELAY_MS);
+    }
+    setBusy(false);
+    // 조회하는 동안 새로 들어온 주문이 있으면 이어서 조회
+    if (!fail && recentOrders().some((o) => baseStage(o) === null && !cache[o.sn])) { setTimeout(() => runCheck(false), 300); return; }
+    const t = new Date();
+    msg(`마지막 조회 ${t.getHours()}:${String(t.getMinutes()).padStart(2, '0')}` + (fail ? ` · 조회 실패 ${fail}건 (잠시 후 다시 눌러 보세요)` : '') + ` · 최근 ${DAYS}일 주문`);
+  }
+
+  function render() {
+    if (!panel) return;
+    const rows = recentOrders().map((o) => ({ o, s: stageOf(o) })).filter((x) => x.s.stage !== -1);
+    const counts = STAGES.map((_, i) => rows.filter((x) => x.s.stage === i).length);
+    const pending = rows.filter((x) => x.s.stage == null).length;
+
+    const chips = panel.querySelector('.pddt-chips');
+    chips.innerHTML = `<span class="pddt-chip ${filter == null ? 'on' : ''}" data-f="">전체 ${rows.length}</span>` +
+      STAGES.map((s, i) => counts[i] ? `<span class="pddt-chip ${filter === i ? 'on' : ''}" data-f="${i}"><i class="pddt-dot" style="background:${s.color}"></i>${s.name} ${counts[i]}</span>` : '').join('') +
+      (pending ? `<span class="pddt-chip" style="cursor:default">조회 전 ${pending}</span>` : '');
+    chips.querySelectorAll('[data-f]').forEach((c) => (c.onclick = () => { filter = c.dataset.f === '' ? null : Number(c.dataset.f); render(); }));
+
+    const body = panel.querySelector('.pddt-body');
+    const order = [S.KR, S.PORT, S.PACK, S.PROC, S.WH, S.CN, S.WAIT, S.DONE];
+    const rowHtml = (o, s, color, inBox) => {
+      const link = o.tn ? `/goods_express.html?tracking_number=${encodeURIComponent(o.tn)}&shipping_id=${encodeURIComponent(o.sid)}&order_sn=${encodeURIComponent(o.sn)}&goods_id=${encodeURIComponent(o.gid)}` : `/order.html?order_sn=${encodeURIComponent(o.sn)}`;
+      const d = o.time ? new Date(o.time * 1000) : null;
+      return `<div class="pddt-row" style="border-left-color:${color}">
+        <img src="${esc(o.thumb)}" loading="lazy" referrerpolicy="no-referrer">
+        <div class="pddt-main">
+          <div class="pddt-name">${esc(o.name)}${o.more ? ` <span style="color:#999;font-weight:400">외 ${o.more}개</span>` : ''}</div>
+          ${o.spec ? `<div class="pddt-spec">${esc(o.spec)}</div>` : ''}
+          ${s.last && !inBox ? `<div class="pddt-last">${esc(s.last)}</div>` : ''}
+          <div class="pddt-time">${d ? `주문 ${d.getMonth() + 1}/${d.getDate()}` : ''}${s.lastTime && !inBox ? ` · 업데이트 ${esc(s.lastTime.slice(5, 16))}` : ''}</div>
+        </div>
+        <a class="pddt-link" href="${esc(link)}" target="_blank">${o.tn ? '배송조회 ↗' : '주문상세 ↗'}</a>
+      </div>`;
+    };
+    let html = '';
+    for (const i of order) {
+      if (filter != null && filter !== i) continue;
+      const list = rows.filter((x) => x.s.stage === i).sort((a, b) => (b.o.time || 0) - (a.o.time || 0));
+      if (!list.length) continue;
+      const ST = STAGES[i];
+      html += `<div class="pddt-group"><div class="pddt-gh"><i class="pddt-dot" style="background:${ST.color}"></i>${ST.name} ${list.length} <small>${ST.desc}</small></div>`;
+      if (i >= S.PACK && i <= S.KR) {
+        // 한국행으로 묶인 송장번호별로 모아서 보여주기
+        const boxes = new Map();
+        for (const x of list) {
+          const key = x.s.ctn && x.s.ctn !== x.o.tn ? x.s.ctn : '';
+          if (!boxes.has(key)) boxes.set(key, []);
+          boxes.get(key).push(x);
+        }
+        for (const [key, items] of boxes) {
+          if (!key) { items.forEach(({ o, s }) => (html += rowHtml(o, s, ST.color, false))); continue; }
+          const s0 = items[0].s;
+          html += `<div class="pddt-box" style="border-color:${ST.color}">
+            <div class="pddt-bh">📦 묶음 ${esc(key)} <small>${esc(s0.ship || '')} · ${items.length}개</small></div>
+            ${s0.last ? `<div class="pddt-last">${esc(s0.last)}${s0.lastTime ? ` <span class="pddt-time">· ${esc(s0.lastTime.slice(5, 16))}</span>` : ''}</div>` : ''}
+            ${items.map(({ o, s }) => rowHtml(o, s, ST.color, true)).join('')}
+          </div>`;
+        }
+      } else {
+        list.forEach(({ o, s }) => (html += rowHtml(o, s, ST.color, false)));
+      }
+      html += `</div>`;
+    }
+    body.innerHTML = html || `<div class="pddt-empty">${pending ? '배송 조회 중이에요…' : '표시할 주문이 없어요'}</div>`;
+  }
+
+  function init() { readInitial(); ensureUI(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+  window.addEventListener('load', readInitial);
+})();
