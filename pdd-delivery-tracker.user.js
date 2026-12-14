@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         핀둬둬 배송 정리
 // @namespace    somo.pdd.delivery
-// @version      1.2
+// @version      1.3
 // @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
 // @match        https://mobile.yangkeduo.com/orders.html*
 // @match        https://mobile.pinduoduo.com/orders.html*
@@ -18,6 +18,8 @@
   const DAYS = 60;            // 최근 며칠 주문까지 볼지
   const CACHE_MIN = 30;       // 배송조회 결과를 몇 분 동안 재사용할지
   const DELAY_MS = 500;       // 배송조회 사이 대기 시간(너무 빠르면 막힐 수 있음)
+  const NEW_HOURS = 24;       // 단계가 바뀐 뒤 몇 시간 동안 '단계 바뀜' 표시를 할지
+  const AUTO_CHECK = true;    // 주문 페이지를 열면 패널을 안 열어도 알아서 조회할지
 
   const STAGES = [
     { name: '발송 대기', desc: '판매자가 아직 안 보냄', color: '#9e9e9e' },
@@ -29,6 +31,8 @@
     { name: '한국 도착 이후', desc: '한국 통관·국내 택배', color: '#1e88e5' },
     { name: '수령 완료', desc: '받은 주문', color: '#7e57c2' },
   ];
+
+  const SHORT = ['대기', '중국', '입고', '합포장', '출고', '통관', '한국', '수령'];
 
   const ORDERS = new Map();
   const CACHE_KEY = 'pddDeliveryCache_v3';
@@ -66,10 +70,10 @@
     });
     updateFab();
     // 패널이 열려 있으면 새로 들어온 주문도 바로 표시하고 조회
-    if (panel) {
-      render();
+    if (panel) render();
+    if (panel || AUTO_CHECK) {
       clearTimeout(autoTimer);
-      autoTimer = setTimeout(() => { if (panel && !running) runCheck(false); }, 1500);
+      autoTimer = setTimeout(() => { if (!running) runCheck(false); }, 1500);
     }
   }
   let autoTimer = null;
@@ -120,8 +124,24 @@
     const sh = (((parseRawData(html) || {}).store || {}).traceData || {}).shipping || {};
     let traces = Array.isArray(sh.traces) ? sh.traces.slice() : [];
     if (Array.isArray(sh.transferTraces)) traces = sh.transferTraces.filter((t) => t && t.info).concat(traces);
-    return { traces, ship: sh.shippingName || '', tn: sh.trackingNumber || o.tn };
+    // 한국 국내 택배 (한국 도착 후에 채워지는 값)
+    let krTn = String(sh.transferTrackingNumber || '');
+    let krShip = String(sh.transferShippingName || '');
+    const krText = traces.filter((t) => Number(t.segmentType || 0) >= 4 || KR_COURIER.test(String(t.info || ''))).map((t) => String(t.info || '')).join(' ');
+    if (!krShip) { const m = krText.match(KR_COURIER); if (m) krShip = courierName(m[0]); }
+    if (!krTn && krShip) { const m = krText.match(/(?<![\d-])\d{10,13}(?![\d-])/); if (m) krTn = m[0]; }
+    return { traces, ship: sh.shippingName || '', tn: sh.trackingNumber || o.tn, krTn, krShip };
   }
+  const KR_COURIER = /CJ\s*대한통운|대한통운|롯데택배|한진택배|우체국\s*택배|우체국|로젠택배|경동택배|CU\s*편의점택배|GS\s*편의점택배|CJ大韩通运|大韩通运|韩进|乐天|韩国邮政|罗珍/;
+  function courierName(s) {
+    if (/대한통운|大韩通运/.test(s)) return 'CJ대한통운';
+    if (/한진|韩进/.test(s)) return '한진택배';
+    if (/롯데|乐天/.test(s)) return '롯데택배';
+    if (/우체국|韩国邮政/.test(s)) return '우체국택배';
+    if (/로젠|罗珍/.test(s)) return '로젠택배';
+    return s.replace(/\s+/g, '');
+  }
+  const krLink = (ship, tn) => `https://search.naver.com/search.naver?query=${encodeURIComponent(`${ship || '택배조회'} ${tn}`)}`;
 
   const RE = {
     kr: /到达韩国|抵达韩国|韩国(清关|派送|配送|签收)|入境清关|进口清关|한국\s*(도착|입항|통관)|입항|수입\s*통관|국내\s*(택배|배송)|배송\s*출발|배송\s*완료|배달\s*완료|대한통운|롯데택배|한진택배|우체국\s*택배|로젠택배/,
@@ -192,6 +212,11 @@
   .pddt-bh{font-weight:700;font-size:14px}
   .pddt-bh small{font-weight:400;color:#888;font-size:12px}
   .pddt-empty{color:#999;text-align:center;padding:40px 0}
+  .pddt-new{display:inline-block;margin-bottom:3px;font-size:11.5px;font-weight:700;color:#e02e24;background:#fdecea;border-radius:6px;padding:1px 7px}
+  .pddt-newchip{border-color:#e02e24;color:#e02e24}
+  .pddt-newchip.on{background:#e02e24;color:#fff}
+  .pddt-kr{margin-top:4px;font-size:12.5px;color:#1e88e5;font-weight:600}
+  .pddt-kr a{color:#1e88e5;margin-left:6px;font-weight:400}
   `;
 
   function ensureUI() {
@@ -206,10 +231,17 @@
     const cut = Date.now() / 1000 - DAYS * 86400;
     return [...ORDERS.values()].filter((o) => !o.time || o.time >= cut);
   }
+  const isNew = (s) => !!(s && s.changedAt && Date.now() - s.changedAt < NEW_HOURS * 3600000);
+  let progress = '';
   function updateFab() {
     if (!fab) return;
-    const n = recentOrders().filter((o) => baseStage(o) !== -1).length;
-    fab.textContent = `📦 배송 정리${n ? ` (${n})` : ''}`;
+    if (progress) { fab.textContent = `📦 조회 중 ${progress}`; return; }
+    const list = recentOrders().map(stageOf).filter((s) => s.stage !== -1);
+    const counts = {};
+    list.forEach((s) => { if (s.stage != null) counts[s.stage] = (counts[s.stage] || 0) + 1; });
+    const parts = [S.KR, S.PORT, S.PACK, S.PROC, S.WH, S.CN, S.WAIT].filter((i) => counts[i]).map((i) => `${SHORT[i]} ${counts[i]}`);
+    const nNew = list.filter(isNew).length;
+    fab.textContent = parts.length ? `📦 ${nNew ? `🔔${nNew} · ` : ''}${parts.join(' · ')}` : `📦 배송 정리${list.length ? ` (${list.length})` : ''}`;
   }
 
   function stageOf(o) {
@@ -274,16 +306,22 @@
     for (const o of todo) {
       i++;
       msg(`배송 조회 중… ${i}/${todo.length}`);
+      progress = `${i}/${todo.length}`; updateFab();
       try {
         const r = await fetchTraces(o);
         const t0 = r.traces[0] || {};
-        cache[o.sn] = { stage: classify(r.traces), last: shortInfo(t0.info), lastTime: t0.time || '', ship: r.ship, ctn: r.tn, tn: o.tn, ts: Date.now() };
+        const prev = cache[o.sn] || {};
+        const stage = classify(r.traces);
+        let changedAt = prev.changedAt || 0, from = prev.from;
+        if (prev.stage != null && stage > prev.stage) { changedAt = Date.now(); from = prev.stage; }
+        cache[o.sn] = { stage, last: shortInfo(t0.info), lastTime: t0.time || '', ship: r.ship, ctn: r.tn, tn: o.tn, krTn: r.krTn, krShip: r.krShip, changedAt, from, ts: Date.now() };
       } catch (e) { fail++; }
       saveCache();
       render();
       await sleep(DELAY_MS);
     }
     setBusy(false);
+    progress = ''; updateFab();
     // 조회하는 동안 새로 들어온 주문이 있으면 이어서 조회
     if (!fail && recentOrders().some((o) => baseStage(o) === null && !cache[o.sn])) { setTimeout(() => runCheck(false), 300); return; }
     const t = new Date();
@@ -295,12 +333,16 @@
     const rows = recentOrders().map((o) => ({ o, s: stageOf(o) })).filter((x) => x.s.stage !== -1);
     const counts = STAGES.map((_, i) => rows.filter((x) => x.s.stage === i).length);
     const pending = rows.filter((x) => x.s.stage == null).length;
+    const nNew = rows.filter((x) => isNew(x.s)).length;
+    updateFab();
 
     const chips = panel.querySelector('.pddt-chips');
     chips.innerHTML = `<span class="pddt-chip ${filter == null ? 'on' : ''}" data-f="">전체 ${rows.length}</span>` +
       STAGES.map((s, i) => counts[i] ? `<span class="pddt-chip ${filter === i ? 'on' : ''}" data-f="${i}"><i class="pddt-dot" style="background:${s.color}"></i>${s.name} ${counts[i]}</span>` : '').join('') +
-      (pending ? `<span class="pddt-chip" style="cursor:default">조회 전 ${pending}</span>` : '');
-    chips.querySelectorAll('[data-f]').forEach((c) => (c.onclick = () => { filter = c.dataset.f === '' ? null : Number(c.dataset.f); render(); }));
+      (pending ? `<span class="pddt-chip" style="cursor:default">조회 전 ${pending}</span>` : '') +
+      (nNew ? `<span class="pddt-chip pddt-newchip ${filter === 'new' ? 'on' : ''}" data-f="new">🔔 단계 바뀜 ${nNew}</span>` : '');
+    if (filter === 'new' && !nNew) filter = null;
+    chips.querySelectorAll('[data-f]').forEach((c) => (c.onclick = () => { const f = c.dataset.f; filter = f === '' ? null : f === 'new' ? 'new' : Number(f); render(); }));
 
     const body = panel.querySelector('.pddt-body');
     const order = [S.KR, S.PORT, S.PACK, S.PROC, S.WH, S.CN, S.WAIT, S.DONE];
@@ -310,9 +352,11 @@
       return `<div class="pddt-row" style="border-left-color:${color}">
         <img src="${esc(o.thumb)}" loading="lazy" referrerpolicy="no-referrer">
         <div class="pddt-main">
+          ${isNew(s) ? `<div class="pddt-new">🔔 ${s.from != null ? `${esc(STAGES[s.from].name)} → ` : ''}${esc(STAGES[s.stage].name)}</div>` : ''}
           <div class="pddt-name">${esc(o.name)}${o.more ? ` <span style="color:#999;font-weight:400">외 ${o.more}개</span>` : ''}</div>
           ${o.spec ? `<div class="pddt-spec">${esc(o.spec)}</div>` : ''}
           ${s.last && !inBox ? `<div class="pddt-last">${esc(s.last)}</div>` : ''}
+          ${s.krTn ? `<div class="pddt-kr">🇰🇷 ${esc(s.krShip || '국내 택배')} ${esc(s.krTn)} <a href="${esc(krLink(s.krShip, s.krTn))}" target="_blank">국내 배송조회 ↗</a></div>` : ''}
           <div class="pddt-time">${d ? `주문 ${d.getMonth() + 1}/${d.getDate()}` : ''}${s.lastTime && !inBox ? ` · 업데이트 ${esc(s.lastTime.slice(5, 16))}` : ''}</div>
         </div>
         <a class="pddt-link" href="${esc(link)}" target="_blank">${o.tn ? '배송조회 ↗' : '주문상세 ↗'}</a>
@@ -320,8 +364,8 @@
     };
     let html = '';
     for (const i of order) {
-      if (filter != null && filter !== i) continue;
-      const list = rows.filter((x) => x.s.stage === i).sort((a, b) => (b.o.time || 0) - (a.o.time || 0));
+      if (typeof filter === 'number' && filter !== i) continue;
+      const list = rows.filter((x) => x.s.stage === i && (filter !== 'new' || isNew(x.s))).sort((a, b) => (b.o.time || 0) - (a.o.time || 0));
       if (!list.length) continue;
       const ST = STAGES[i];
       html += `<div class="pddt-group"><div class="pddt-gh"><i class="pddt-dot" style="background:${ST.color}"></i>${ST.name} ${list.length} <small>${ST.desc}</small></div>`;
@@ -353,5 +397,8 @@
   function init() { readInitial(); ensureUI(); }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
-  window.addEventListener('load', readInitial);
+  window.addEventListener('load', () => {
+    readInitial();
+    if (AUTO_CHECK) setTimeout(() => { if (!running) runCheck(false); }, 2500);
+  });
 })();
