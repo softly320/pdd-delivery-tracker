@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         핀둬둬 배송 정리
 // @namespace    somo.pdd.delivery
-// @version      1.3
+// @version      1.4
 // @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
 // @match        https://mobile.yangkeduo.com/orders.html*
 // @match        https://mobile.pinduoduo.com/orders.html*
@@ -16,7 +16,9 @@
 
   // ===== 설정 =====
   const DAYS = 60;            // 최근 며칠 주문까지 볼지
-  const CACHE_MIN = 30;       // 배송조회 결과를 몇 분 동안 재사용할지
+  const CACHE_MIN = 30;       // '배송 조회하기' 버튼을 눌렀을 때 몇 분 지난 결과만 다시 조회할지
+  const AUTO_CACHE_HOURS = 3; // 자동 조회(페이지 열 때·패널 열 때)는 몇 시간 지난 결과만 다시 조회할지
+  const DONE_CACHE_HOURS = 12; // 한국 도착 이후 단계는 자동 조회를 더 드물게
   const DELAY_MS = 500;       // 배송조회 사이 대기 시간(너무 빠르면 막힐 수 있음)
   const NEW_HOURS = 24;       // 단계가 바뀐 뒤 몇 시간 동안 '단계 바뀜' 표시를 할지
   const AUTO_CHECK = true;    // 주문 페이지를 열면 패널을 안 열어도 알아서 조회할지
@@ -73,7 +75,7 @@
     if (panel) render();
     if (panel || AUTO_CHECK) {
       clearTimeout(autoTimer);
-      autoTimer = setTimeout(() => { if (!running) runCheck(false); }, 1500);
+      autoTimer = setTimeout(() => { if (!running) runCheck('auto'); }, 1500);
     }
   }
   let autoTimer = null;
@@ -272,7 +274,7 @@
     panel.querySelector('[data-a=refresh]').onclick = () => runCheck(true);
     panel.querySelector('[data-a=load]').onclick = loadAll;
     render();
-    runCheck(false);
+    runCheck('auto');
   }
   function msg(t) { if (panel) panel.querySelector('.pddt-msg').textContent = t; }
   function setBusy(b) { running = b; if (panel) panel.querySelectorAll('.pddt-btns button').forEach((x) => (x.disabled = b)); }
@@ -294,14 +296,22 @@
     window.scrollTo(0, 0);
     setBusy(false);
     msg(`주문 ${ORDERS.size}건 불러옴`);
-    await runCheck(false);
+    await runCheck('auto');
   }
 
-  async function runCheck(force) {
+  // mode: true = 캐시 무시, false = 버튼(30분), 'auto' = 자동(몇 시간)
+  function needCheck(o, mode, now) {
+    const c = cache[o.sn];
+    if (mode === true || !c || c.tn !== o.tn) return true;
+    const age = now - c.ts;
+    if (mode === 'auto') return age > (c.stage >= S.KR ? DONE_CACHE_HOURS : AUTO_CACHE_HOURS) * 3600000;
+    return age > CACHE_MIN * 60000;
+  }
+  async function runCheck(mode) {
     if (running) return;
     setBusy(true);
     const now = Date.now();
-    const todo = recentOrders().filter((o) => baseStage(o) === null && (force || !cache[o.sn] || now - cache[o.sn].ts > CACHE_MIN * 60000 || cache[o.sn].tn !== o.tn));
+    const todo = recentOrders().filter((o) => baseStage(o) === null && needCheck(o, mode, now));
     let i = 0, fail = 0;
     for (const o of todo) {
       i++;
@@ -323,7 +333,7 @@
     setBusy(false);
     progress = ''; updateFab();
     // 조회하는 동안 새로 들어온 주문이 있으면 이어서 조회
-    if (!fail && recentOrders().some((o) => baseStage(o) === null && !cache[o.sn])) { setTimeout(() => runCheck(false), 300); return; }
+    if (!fail && recentOrders().some((o) => baseStage(o) === null && !cache[o.sn])) { setTimeout(() => runCheck('auto'), 300); return; }
     const t = new Date();
     msg(`마지막 조회 ${t.getHours()}:${String(t.getMinutes()).padStart(2, '0')}` + (fail ? ` · 조회 실패 ${fail}건 (잠시 후 다시 눌러 보세요)` : '') + ` · 최근 ${DAYS}일 주문`);
   }
@@ -399,6 +409,6 @@
   else init();
   window.addEventListener('load', () => {
     readInitial();
-    if (AUTO_CHECK) setTimeout(() => { if (!running) runCheck(false); }, 2500);
+    if (AUTO_CHECK) setTimeout(() => { if (!running) runCheck('auto'); }, 2500);
   });
 })();
