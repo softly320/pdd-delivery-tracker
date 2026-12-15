@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         핀둬둬 배송 정리
 // @namespace    somo.pdd.delivery
-// @version      1.4
+// @version      1.5
 // @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
 // @match        https://mobile.yangkeduo.com/orders.html*
 // @match        https://mobile.pinduoduo.com/orders.html*
 // @run-at       document-start
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @connect      7customs.com
 // @updateURL    https://raw.githubusercontent.com/softly320/pdd-delivery-tracker/main/pdd-delivery-tracker.user.js
 // @downloadURL  https://raw.githubusercontent.com/softly320/pdd-delivery-tracker/main/pdd-delivery-tracker.user.js
 // ==/UserScript==
@@ -22,6 +24,8 @@
   const DELAY_MS = 500;       // 배송조회 사이 대기 시간(너무 빠르면 막힐 수 있음)
   const NEW_HOURS = 24;       // 단계가 바뀐 뒤 몇 시간 동안 '단계 바뀜' 표시를 할지
   const AUTO_CHECK = true;    // 주문 페이지를 열면 패널을 안 열어도 알아서 조회할지
+  const CUSTOMS = true;       // 묶음 번호로 통관알리미(7customs.com) 통관 상태도 같이 볼지
+  const CUSTOMS_MIN = 60;     // 통관 상태 자동 조회 간격(분) — 통관완료된 건은 12시간
 
   const STAGES = [
     { name: '발송 대기', desc: '판매자가 아직 안 보냄', color: '#9e9e9e' },
@@ -36,12 +40,17 @@
 
   const SHORT = ['대기', '중국', '입고', '합포장', '출고', '통관', '한국', '수령'];
 
+  const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const ORDERS = new Map();
   const CACHE_KEY = 'pddDeliveryCache_v3';
   const S = { WAIT: 0, CN: 1, WH: 2, PROC: 3, PACK: 4, PORT: 5, KR: 6, DONE: 7 };
   let cache = {};
   try { cache = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}'); } catch (e) {}
   const saveCache = () => { try { localStorage.setItem(CACHE_KEY, JSON.stringify(cache)); } catch (e) {} };
+  const CUS_KEY = 'pddCustomsCache_v1';
+  let cus = {};
+  try { cus = JSON.parse(localStorage.getItem(CUS_KEY) || '{}'); } catch (e) {}
+  const saveCus = () => { try { localStorage.setItem(CUS_KEY, JSON.stringify(cus)); } catch (e) {} };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -81,8 +90,8 @@
   let autoTimer = null;
 
   // 페이지가 주문목록을 더 불러올 때 같이 받아두기
-  const oOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (m, u) {
+  const oOpen = W.XMLHttpRequest.prototype.open;
+  W.XMLHttpRequest.prototype.open = function (m, u) {
     if (/order_list/.test(String(u))) {
       this.addEventListener('load', function () {
         try { addOrders(JSON.parse(this.responseText).orders); } catch (e) {}
@@ -90,8 +99,8 @@
     }
     return oOpen.apply(this, arguments);
   };
-  const oFetch = window.fetch;
-  window.fetch = function (u) {
+  const oFetch = W.fetch;
+  W.fetch = function (u) {
     const p = oFetch.apply(this, arguments);
     if (/order_list/.test(String(u && u.url ? u.url : u))) {
       p.then((r) => r.clone().json()).then((j) => addOrders(j.orders)).catch(() => {});
@@ -101,7 +110,7 @@
 
   function readInitial() {
     try {
-      const s = window.rawData && window.rawData.ordersStore;
+      const s = W.rawData && W.rawData.ordersStore;
       if (s) { addOrders(s.initOdersList); addOrders(s.orders); addOrders(s.currentList); }
     } catch (e) {}
   }
@@ -122,7 +131,7 @@
   }
   async function fetchTraces(o) {
     const u = `/goods_express.html?tracking_number=${encodeURIComponent(o.tn)}&shipping_id=${encodeURIComponent(o.sid)}&order_sn=${encodeURIComponent(o.sn)}&goods_id=${encodeURIComponent(o.gid)}`;
-    const html = await oFetch.call(window, u, { credentials: 'include' }).then((r) => r.text());
+    const html = await oFetch.call(W, u, { credentials: 'include' }).then((r) => r.text());
     const sh = (((parseRawData(html) || {}).store || {}).traceData || {}).shipping || {};
     let traces = Array.isArray(sh.traces) ? sh.traces.slice() : [];
     if (Array.isArray(sh.transferTraces)) traces = sh.transferTraces.filter((t) => t && t.info).concat(traces);
@@ -179,6 +188,78 @@
   }
   const shortInfo = (s) => { s = String(s || ''); const k = s.split('|')[0].trim(); return /[가-힣]/.test(k) ? k : s; };
 
+
+  // ===== 통관알리미(7customs.com) =====
+  const cusUrl = (n) => `https://7customs.com/customs/${new Date().getFullYear()}/hbl/${encodeURIComponent(n)}`;
+  function gmGet(url) {
+    return new Promise((res, rej) => {
+      if (typeof GM_xmlhttpRequest !== 'function') return rej(new Error('GM 없음'));
+      GM_xmlhttpRequest({ method: 'GET', url, timeout: 20000, onload: (r) => (r.status === 200 ? res(r.responseText) : rej(new Error('HTTP ' + r.status))), onerror: rej, ontimeout: rej });
+    });
+  }
+  async function fetchCustoms(n) {
+    const html = await gmGet(`https://7customs.com/api/tracking/${new Date().getFullYear()}/hbl/${encodeURIComponent(n)}?n=`);
+    const d = new DOMParser().parseFromString(html, 'text/html');
+    const tx = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : '');
+    const card = d.querySelector('.rv-status');
+    if (!card) return { name: '', step: -1 };
+    const steps = [...d.querySelectorAll('.st3-step')].map((e) => ({ label: tx(e.querySelector('.st3-label')), sub: tx(e.querySelector('.st3-sub')), done: e.classList.contains('is-done'), cur: e.classList.contains('is-cur') }));
+    let step = steps.findIndex((x) => x.cur);
+    const arr = steps[0] && (steps[0].done || (step > 0)) ? steps[0].sub : '';
+    const cls = (String(card.className).match(/\bst3-(?!band|name|track|step|dot|label|sub|id|k|body|form|field)[a-z-]+/) || [''])[0];
+    return { name: tx(d.querySelector('.st3-name')), step, cls, arr, date: tx(d.querySelector('.ec-date')), pill: tx(d.querySelector('.ec-pill')) };
+  }
+  // 통관 단계: 0 도착 전 / 1 통관중 / 2 확인필요 / 3 통관완료
+  const cusArrived = (c) => !!(c && c.step >= 1);
+  const cusColor = (c) => (!c || !c.name ? '#999' : c.step >= 3 ? '#2e7d32' : c.step === 2 ? '#e53935' : c.step === 1 ? '#1e88e5' : '#888');
+  const cusNew = (c) => !!(c && c.changedAt && Date.now() - c.changedAt < NEW_HOURS * 3600000);
+  function boxNumbers() {
+    const set = new Set();
+    for (const o of recentOrders()) {
+      const c = cache[o.sn];
+      if (baseStage(o) !== null || !c || c.stage < S.PORT) continue;
+      if (c.ctn && c.ctn !== o.tn) set.add(c.ctn);
+    }
+    return [...set];
+  }
+  let cusRunning = false;
+  async function runCustoms(mode) {
+    if (!CUSTOMS || cusRunning) return;
+    cusRunning = true;
+    const now = Date.now();
+    const todo = boxNumbers().filter((n) => {
+      const c = cus[n];
+      if (mode === true || !c) return true;
+      const lim = c.step >= 3 ? 12 * 60 : mode === 'auto' ? CUSTOMS_MIN : Math.min(CUSTOMS_MIN, CACHE_MIN);
+      return now - c.ts > lim * 60000;
+    });
+    let i = 0;
+    for (const n of todo) {
+      i++;
+      msg(`통관알리미 조회 중… ${i}/${todo.length}`);
+      try {
+        const r = await fetchCustoms(n);
+        const prev = cus[n] || {};
+        let changedAt = prev.changedAt || 0;
+        if (prev.ts && r.name && r.name !== prev.name) changedAt = Date.now();
+        cus[n] = Object.assign(r, { changedAt, ts: Date.now() });
+      } catch (e) { if (cus[n]) cus[n].err = 1; }
+      saveCus();
+      render(); updateFab();
+      await sleep(DELAY_MS);
+    }
+    cusRunning = false;
+    if (todo.length) msg(lastMsg);
+  }
+  function cusLine(n) {
+    const c = cus[n];
+    const link = `<a href="${esc(cusUrl(n))}" target="_blank">통관알리미 ↗</a>`;
+    if (!c) return `<div class="pddt-cus" style="color:#999">🛃 통관 정보 조회 전 ${link}</div>`;
+    const name = c.name || '통관알리미에 아직 정보 없음';
+    const extra = [c.arr && c.step >= 1 ? `입항 ${c.arr}` : '', c.date ? (c.step >= 3 ? c.date : `예상 ${c.date}`) : ''].filter(Boolean).join(' · ');
+    return `<div class="pddt-cus" style="color:${cusColor(c)}">${cusNew(c) ? '🔔 ' : ''}🛃 ${esc(name)}${extra ? ` <span class="pddt-time">· ${esc(extra)}</span>` : ''} ${link}</div>`;
+  }
+
   // ===== 화면 =====
   let fab, panel, running = false, filter = null;
   const css = `
@@ -219,6 +300,8 @@
   .pddt-newchip.on{background:#e02e24;color:#fff}
   .pddt-kr{margin-top:4px;font-size:12.5px;color:#1e88e5;font-weight:600}
   .pddt-kr a{color:#1e88e5;margin-left:6px;font-weight:400}
+  .pddt-cus{margin-top:4px;font-size:13px;font-weight:700}
+  .pddt-cus a{color:inherit;margin-left:6px;font-weight:400;font-size:12px}
   `;
 
   function ensureUI() {
@@ -242,7 +325,7 @@
     const counts = {};
     list.forEach((s) => { if (s.stage != null) counts[s.stage] = (counts[s.stage] || 0) + 1; });
     const parts = [S.KR, S.PORT, S.PACK, S.PROC, S.WH, S.CN, S.WAIT].filter((i) => counts[i]).map((i) => `${SHORT[i]} ${counts[i]}`);
-    const nNew = list.filter(isNew).length;
+    const nNew = list.filter(isNew).length + boxNumbers().filter((n) => cusNew(cus[n])).length;
     fab.textContent = parts.length ? `📦 ${nNew ? `🔔${nNew} · ` : ''}${parts.join(' · ')}` : `📦 배송 정리${list.length ? ` (${list.length})` : ''}`;
   }
 
@@ -250,7 +333,9 @@
     const b = baseStage(o);
     if (b !== null) return { stage: b };
     const c = cache[o.sn];
-    return c ? c : { stage: null };
+    if (!c) return { stage: null };
+    if (c.stage < S.KR && c.ctn && c.ctn !== o.tn && cusArrived(cus[c.ctn])) return Object.assign({}, c, { stage: S.KR });
+    return c;
   }
 
   function openPanel() {
@@ -276,6 +361,7 @@
     render();
     runCheck('auto');
   }
+  let lastMsg = '';
   function msg(t) { if (panel) panel.querySelector('.pddt-msg').textContent = t; }
   function setBusy(b) { running = b; if (panel) panel.querySelectorAll('.pddt-btns button').forEach((x) => (x.disabled = b)); }
 
@@ -335,7 +421,10 @@
     // 조회하는 동안 새로 들어온 주문이 있으면 이어서 조회
     if (!fail && recentOrders().some((o) => baseStage(o) === null && !cache[o.sn])) { setTimeout(() => runCheck('auto'), 300); return; }
     const t = new Date();
+    lastMsg = `마지막 조회 ${t.getHours()}:${String(t.getMinutes()).padStart(2, '0')}` + (fail ? ` · 조회 실패 ${fail}건` : '') + ` · 최근 ${DAYS}일 주문`;
     msg(`마지막 조회 ${t.getHours()}:${String(t.getMinutes()).padStart(2, '0')}` + (fail ? ` · 조회 실패 ${fail}건 (잠시 후 다시 눌러 보세요)` : '') + ` · 최근 ${DAYS}일 주문`);
+
+    runCustoms(mode);
   }
 
   function render() {
@@ -392,6 +481,7 @@
           const s0 = items[0].s;
           html += `<div class="pddt-box" style="border-color:${ST.color}">
             <div class="pddt-bh">📦 묶음 ${esc(key)} <small>${esc(s0.ship || '')} · ${items.length}개</small></div>
+            ${CUSTOMS ? cusLine(key) : ''}
             ${s0.last ? `<div class="pddt-last">${esc(s0.last)}${s0.lastTime ? ` <span class="pddt-time">· ${esc(s0.lastTime.slice(5, 16))}</span>` : ''}</div>` : ''}
             ${items.map(({ o, s }) => rowHtml(o, s, ST.color, true)).join('')}
           </div>`;
