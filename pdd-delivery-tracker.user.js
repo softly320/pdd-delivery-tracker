@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         핀둬둬 배송 정리
 // @namespace    somo.pdd.delivery
-// @version      1.6
+// @version      1.7
 // @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
 // @match        https://mobile.yangkeduo.com/orders.html*
 // @match        https://mobile.pinduoduo.com/orders.html*
@@ -265,6 +265,13 @@
     }
     return [...set];
   }
+  async function checkCustoms(n) {
+    const r = await fetchCustoms(n);
+    const prev = cus[n] || {};
+    let changedAt = prev.changedAt || 0;
+    if (prev.ts && r.name && r.name !== prev.name) changedAt = Date.now();
+    cus[n] = Object.assign(r, { changedAt, ts: Date.now() });
+  }
   let cusRunning = false;
   async function runCustoms(mode) {
     if (!CUSTOMS || cusRunning) return;
@@ -281,11 +288,7 @@
       i++;
       msg(`통관알리미 조회 중… ${i}/${todo.length}`);
       try {
-        const r = await fetchCustoms(n);
-        const prev = cus[n] || {};
-        let changedAt = prev.changedAt || 0;
-        if (prev.ts && r.name && r.name !== prev.name) changedAt = Date.now();
-        cus[n] = Object.assign(r, { changedAt, ts: Date.now() });
+        await checkCustoms(n);
       } catch (e) { if (cus[n]) cus[n].err = 1; }
       saveCus();
       render(); updateFab();
@@ -343,6 +346,10 @@
   .pddt-newchip.on{background:#e02e24;color:#fff}
   .pddt-kr{margin-top:4px;font-size:12.5px;color:#1e88e5;font-weight:600}
   .pddt-kr a{color:#1e88e5;margin-left:6px;font-weight:400}
+  .pddt-re{border:1px solid #ddd;background:#fff;border-radius:6px;padding:1px 7px;font-size:12px;color:#555;cursor:pointer;margin-left:6px}
+  .pddt-re:hover{border-color:#e02e24;color:#e02e24}
+  .pddt-re:disabled{opacity:.4;cursor:default}
+  .pddt-side{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:6px}
   .pddt-cus{margin-top:4px;font-size:13px;font-weight:700}
   .pddt-cus a{color:inherit;margin-left:6px;font-weight:400;font-size:12px}
   `;
@@ -401,12 +408,18 @@
     panel.querySelector('[data-a=check]').onclick = () => runCheck(false);
     panel.querySelector('[data-a=refresh]').onclick = () => runCheck(true);
     panel.querySelector('[data-a=load]').onclick = loadAll;
+    panel.querySelector('.pddt-body').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-re]');
+      if (!b) return;
+      e.preventDefault();
+      refreshSome(b.dataset.re.split(',').filter(Boolean), b.dataset.box || '');
+    });
     render();
     runCheck('auto');
   }
   let lastMsg = '';
   function msg(t) { if (panel) panel.querySelector('.pddt-msg').textContent = t; }
-  function setBusy(b) { running = b; if (panel) panel.querySelectorAll('.pddt-btns button').forEach((x) => (x.disabled = b)); }
+  function setBusy(b) { running = b; if (panel) panel.querySelectorAll('.pddt-btns button, .pddt-re').forEach((x) => (x.disabled = b)); }
 
   async function loadAll() {
     if (running) return;
@@ -426,6 +439,41 @@
     setBusy(false);
     msg(`주문 ${ORDERS.size}건 불러옴`);
     await runCheck('auto');
+  }
+
+  async function checkOrder(o) {
+    const r = await fetchTraces(o);
+    const t0 = r.traces[0] || {};
+    const prev = cache[o.sn] || {};
+    const stage = classify(r.traces);
+    let changedAt = prev.changedAt || 0, from = prev.from;
+    if (prev.stage != null && stage > prev.stage) { changedAt = Date.now(); from = prev.stage; }
+    cache[o.sn] = { stage, last: shortInfo(t0.info), lastTime: t0.time || '', ship: r.ship, ctn: r.tn, tn: o.tn, krTn: r.krTn, krShip: r.krShip, changedAt, from, ts: Date.now() };
+  }
+  // 특정 주문(또는 묶음 하나)만 캐시 무시하고 바로 다시 조회
+  async function refreshSome(sns, box) {
+    if (running) { msg('다른 조회가 끝나면 다시 눌러 주세요'); return; }
+    const list = sns.map((sn) => ORDERS.get(sn)).filter((o) => o && o.tn && baseStage(o) === null);
+    if (!list.length && !box) return;
+    setBusy(true);
+    let i = 0, fail = 0;
+    for (const o of list) {
+      i++;
+      msg(`선택한 건 다시 조회 중… ${i}/${list.length}`);
+      try { await checkOrder(o); } catch (e) { fail++; }
+      saveCache(); render();
+      if (i < list.length) await sleep(DELAY_MS);
+    }
+    const n = box || (list[0] && cache[list[0].sn] && cache[list[0].sn].ctn);
+    if (CUSTOMS && n && boxNumbers().includes(n)) {
+      msg('통관알리미 다시 조회 중…');
+      try { await checkCustoms(n); } catch (e) { if (cus[n]) cus[n].err = 1; fail++; }
+      saveCus();
+    }
+    setBusy(false);
+    render();
+    const t = new Date();
+    msg(`${list.length ? `${list.length}건` : '묶음'} 다시 조회함 ${t.getHours()}:${String(t.getMinutes()).padStart(2, '0')}` + (fail ? ` · 실패 ${fail}건` : ''));
   }
 
   // mode: true = 캐시 무시, false = 버튼(30분), 'auto' = 자동(몇 시간)
@@ -449,13 +497,7 @@
       msg(`배송 조회 중… ${i}/${todo.length}`);
       progress = `${i}/${todo.length}`; updateFab();
       try {
-        const r = await fetchTraces(o);
-        const t0 = r.traces[0] || {};
-        const prev = cache[o.sn] || {};
-        const stage = classify(r.traces);
-        let changedAt = prev.changedAt || 0, from = prev.from;
-        if (prev.stage != null && stage > prev.stage) { changedAt = Date.now(); from = prev.stage; }
-        cache[o.sn] = { stage, last: shortInfo(t0.info), lastTime: t0.time || '', ship: r.ship, ctn: r.tn, tn: o.tn, krTn: r.krTn, krShip: r.krShip, changedAt, from, ts: Date.now() };
+        await checkOrder(o);
       } catch (e) { fail++; }
       saveCache();
       render();
@@ -503,7 +545,10 @@
           ${s.krTn && !inBox ? `<div class="pddt-kr">🇰🇷 ${esc(s.krShip || '국내 택배')} ${esc(s.krTn)} <a href="${esc(krLink(s.krShip, s.krTn))}" target="_blank">국내 배송조회 ↗</a></div>` : ''}
           <div class="pddt-time">${d ? `주문 ${d.getMonth() + 1}/${d.getDate()}` : ''}${s.lastTime && !inBox ? ` · 업데이트 ${esc(s.lastTime.slice(5, 16))}` : ''}</div>
         </div>
-        <a class="pddt-link" href="${esc(link)}" target="_blank">${o.tn ? '배송조회 ↗' : '주문상세 ↗'}</a>
+        <div class="pddt-side">
+          <a class="pddt-link" href="${esc(link)}" target="_blank">${o.tn ? '배송조회 ↗' : '주문상세 ↗'}</a>
+          ${o.tn && !inBox ? `<button class="pddt-re" data-re="${esc(o.sn)}" title="이 주문만 다시 조회"${running ? ' disabled' : ''}>↻ 새로 조회</button>` : ''}
+        </div>
       </div>`;
     };
     let html = '';
@@ -525,7 +570,7 @@
           if (!key) { items.forEach(({ o, s }) => (html += rowHtml(o, s, ST.color, false))); continue; }
           const s0 = items[0].s;
           html += `<div class="pddt-box" style="border-color:${ST.color}">
-            <div class="pddt-bh">📦 묶음 ${esc(key)} <small>${esc(s0.ship || '')} · ${items.length}개</small></div>
+            <div class="pddt-bh">📦 묶음 ${esc(key)} <small>${esc(s0.ship || '')} · ${items.length}개</small><button class="pddt-re" data-re="${esc(items.map((x) => x.o.sn).join(','))}" data-box="${esc(key)}" title="이 묶음만 다시 조회(통관 상태 포함)"${running ? ' disabled' : ''}>↻ 묶음 새로 조회</button></div>
             ${CUSTOMS ? cusLine(key) : ''}
             ${s0.krTn || s0.krShip ? `<div class="pddt-kr">🚚 ${esc(s0.krShip || '국내 택배')} ${esc(s0.krTn || '')} ${s0.krTn ? `<a href="${esc(krLink(s0.krShip, s0.krTn))}" target="_blank">국내 배송조회 ↗</a>` : ''}</div>` : ''}
             ${s0.last ? `<div class="pddt-last">${esc(s0.last)}${s0.lastTime ? ` <span class="pddt-time">· ${esc(s0.lastTime.slice(5, 16))}</span>` : ''}</div>` : ''}
