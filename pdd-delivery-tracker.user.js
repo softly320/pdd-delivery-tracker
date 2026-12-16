@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         핀둬둬 배송 정리
 // @namespace    somo.pdd.delivery
-// @version      1.7
+// @version      1.8
 // @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
 // @match        https://mobile.yangkeduo.com/orders.html*
 // @match        https://mobile.pinduoduo.com/orders.html*
@@ -122,6 +122,35 @@
     }
     return p;
   };
+
+  // 주문목록 API를 직접 불러서 스크롤 없이 최근 주문 전부 가져오기 (20건씩, 직전 마지막 주문번호로 이어받기)
+  let listLoading = null;
+  function fetchOrderList() {
+    if (listLoading) return listLoading;
+    listLoading = (async () => {
+      const cut = Date.now() / 1000 - DAYS * 86400;
+      const uid = (document.cookie.match(/pdd_user_id=(\d+)/) || [])[1] || (W.rawData && W.rawData.ordersStore && W.rawData.ordersStore.uid) || '';
+      const url = `/proxy/api/api/aristotle/order_list_v4${uid ? `?pdduid=${uid}` : ''}`;
+      let offset = '', total = 0;
+      for (let p = 0; p < 30; p++) {
+        const body = { type: 'all', page: 1, origin_host_name: location.hostname, scene: 'order_list_h5', page_from: 0, front_env: 1, pay_front_supports: [], size: 20 };
+        if (offset) body.offset = offset;
+        const j = await oFetch.call(W, url, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json;charset=UTF-8' }, body: JSON.stringify(body) }).then((r) => r.json());
+        const list = Array.isArray(j && j.orders) ? j.orders : [];
+        if (!list.length) break;
+        total += list.length;
+        addOrders(list);
+        msg(`주문 불러오는 중… ${ORDERS.size}건`);
+        const last = list[list.length - 1];
+        const oldest = Math.min(...list.map((o) => Number(o.order_time || o.orderTime || Infinity)));
+        if (oldest < cut || !(last.order_sn || last.orderSn)) break;
+        offset = `MO-01-${last.order_sn || last.orderSn}`;
+        await sleep(300);
+      }
+      return total;
+    })().finally(() => { listLoading = null; });
+    return listLoading;
+  }
 
   function readInitial() {
     try {
@@ -424,6 +453,15 @@
   async function loadAll() {
     if (running) return;
     setBusy(true);
+    // 먼저 API로 한 번에 불러오고, 안 되면 예전처럼 스크롤로
+    let n = 0;
+    try { n = await fetchOrderList(); } catch (e) {}
+    if (n) {
+      setBusy(false);
+      msg(`주문 ${ORDERS.size}건 불러옴`);
+      await runCheck('auto');
+      return;
+    }
     const cut = Date.now() / 1000 - DAYS * 86400;
     let prev = -1, same = 0;
     while (same < 4) {
@@ -590,6 +628,10 @@
   else init();
   window.addEventListener('load', () => {
     readInitial();
-    if (AUTO_CHECK) setTimeout(() => { if (!running) runCheck('auto'); }, 2500);
+    // 페이지를 열면 스크롤 안 해도 최근 주문을 전부 불러옴
+    setTimeout(async () => {
+      try { await fetchOrderList(); } catch (e) {}
+      if (AUTO_CHECK && !running) runCheck('auto');
+    }, 1500);
   });
 })();
