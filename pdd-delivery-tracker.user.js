@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         핀둬둬 배송 정리
 // @namespace    somo.pdd.delivery
-// @version      1.5
+// @version      1.6
 // @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
 // @match        https://mobile.yangkeduo.com/orders.html*
 // @match        https://mobile.pinduoduo.com/orders.html*
@@ -34,19 +34,34 @@
     { name: '합포장 처리 중', desc: '창고에서 묶음 작업 중', color: '#cddc39' },
     { name: '패킹·출고', desc: '한국행 포장 완료', color: '#8bc34a' },
     { name: '통관항 이동', desc: '중국 항구로 이동·출항 준비', color: '#26a69a' },
-    { name: '한국 도착 이후', desc: '한국 통관·국내 택배', color: '#1e88e5' },
+    { name: '한국 도착·통관', desc: '한국 입항, 수입통관 중', color: '#1e88e5' },
+    { name: '국내 택배 배송중', desc: '통관 완료, 국내 택배사에 넘어감', color: '#3949ab' },
     { name: '수령 완료', desc: '받은 주문', color: '#7e57c2' },
   ];
 
-  const SHORT = ['대기', '중국', '입고', '합포장', '출고', '통관', '한국', '수령'];
+  const SHORT = ['대기', '중국', '입고', '합포장', '출고', '통관', '한국', '택배', '수령'];
 
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const ORDERS = new Map();
-  const CACHE_KEY = 'pddDeliveryCache_v3';
-  const S = { WAIT: 0, CN: 1, WH: 2, PROC: 3, PACK: 4, PORT: 5, KR: 6, DONE: 7 };
+  const CACHE_KEY = 'pddDeliveryCache_v4';
+  const S = { WAIT: 0, CN: 1, WH: 2, PROC: 3, PACK: 4, PORT: 5, KR: 6, DLV: 7, DONE: 8 };
   let cache = {};
   try { cache = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}'); } catch (e) {}
   const saveCache = () => { try { localStorage.setItem(CACHE_KEY, JSON.stringify(cache)); } catch (e) {} };
+  // v1.5까지의 저장 결과 옮기기: 단계 번호가 하나 늘었고, 한국 도착 건은 다시 조회
+  try {
+    const old = localStorage.getItem('pddDeliveryCache_v3');
+    if (old && !localStorage.getItem(CACHE_KEY)) {
+      cache = JSON.parse(old);
+      for (const v of Object.values(cache)) {
+        if (v.stage >= 7) v.stage++;
+        if (v.from >= 7) v.from++;
+        if (v.stage >= S.PORT) v.ts = 0;
+      }
+      saveCache();
+      localStorage.removeItem('pddDeliveryCache_v3');
+    }
+  } catch (e) {}
   const CUS_KEY = 'pddCustomsCache_v1';
   let cus = {};
   try { cus = JSON.parse(localStorage.getItem(CUS_KEY) || '{}'); } catch (e) {}
@@ -135,27 +150,50 @@
     const sh = (((parseRawData(html) || {}).store || {}).traceData || {}).shipping || {};
     let traces = Array.isArray(sh.traces) ? sh.traces.slice() : [];
     if (Array.isArray(sh.transferTraces)) traces = sh.transferTraces.filter((t) => t && t.info).concat(traces);
-    // 한국 국내 택배 (한국 도착 후에 채워지는 값)
+    const boxTn = String(sh.trackingNumber || o.tn);
+    // 한국 국내 택배 — 통관 끝나고 택배사에 넘어간 기록(예: "HANJIN 집화 완료")에서 택배사 찾기
     let krTn = String(sh.transferTrackingNumber || '');
     let krShip = String(sh.transferShippingName || '');
-    const krText = traces.filter((t) => Number(t.segmentType || 0) >= 4 || KR_COURIER.test(String(t.info || ''))).map((t) => String(t.info || '')).join(' ');
-    if (!krShip) { const m = krText.match(KR_COURIER); if (m) krShip = courierName(m[0]); }
-    if (!krTn && krShip) { const m = krText.match(/(?<![\d-])\d{10,13}(?![\d-])/); if (m) krTn = m[0]; }
-    return { traces, ship: sh.shippingName || '', tn: sh.trackingNumber || o.tn, krTn, krShip };
+    let krIdx = -1;
+    traces.forEach((t, i) => { if (Number(t.segmentType || 0) !== 1 && RE.kr.test(String(t.info || ''))) krIdx = i; });
+    const krLines = traces.filter((t, i) => Number(t.segmentType || 0) !== 1 && RE.dlv.test(String(t.info || '')) && (i < krIdx || COURIERS.some(([re]) => re.test(String(t.info || ''))))).map((t) => String(t.info || ''));
+    if (!krShip) for (const l of krLines) { krShip = courierName(l); if (krShip) break; }
+    if (krShip || krLines.length) {
+      if (!krTn) { const m = krLines.join(' ').match(/(?<![\d-])\d{10,14}(?![\d-])/); if (m) krTn = m[0]; }
+      // 따로 적힌 번호가 없으면 한국행 묶음 번호가 곧 국내 택배 송장번호
+      if (!krTn && boxTn !== o.tn) krTn = boxTn;
+    }
+    return { traces, ship: sh.shippingName || '', tn: boxTn, krTn, krShip };
   }
-  const KR_COURIER = /CJ\s*대한통운|대한통운|롯데택배|한진택배|우체국\s*택배|우체국|로젠택배|경동택배|CU\s*편의점택배|GS\s*편의점택배|CJ大韩通运|大韩通运|韩进|乐天|韩国邮政|罗珍/;
+  // 국내 택배사 (영어·한글·중국어 표기 모두) — 목록에 없는 택배사도 기록에 적힌 이름 그대로 보여줌
+  const COURIERS = [
+    [/HANJIN|한진|韩进/i, '한진택배'],
+    [/\bCJ\b|CJ\s*(GLS|LOGISTICS|대한통운)|대한통운|大韩通运/i, 'CJ대한통운'],
+    [/LOTTE|롯데|乐天/i, '롯데택배'],
+    [/EPOST|K-?POST|KOREA\s*POST|POST\s*OFFICE|우체국|韩国邮政/i, '우체국택배'],
+    [/LOGEN|로젠|罗珍/i, '로젠택배'],
+    [/KDEXP|KYUNGDONG|경동/i, '경동택배'],
+    [/ILYANG|일양/i, '일양로지스'],
+    [/DAESIN|대신택배/i, '대신택배'],
+    [/CVSNET|GS\s*POSTBOX|GS\s*편의점/i, 'GS편의점택배'],
+    [/CU\s*POST|CU\s*편의점/i, 'CU편의점택배'],
+    [/COUPANG|쿠팡/i, '쿠팡로지스틱스'],
+  ];
   function courierName(s) {
-    if (/대한통운|大韩通运/.test(s)) return 'CJ대한통운';
-    if (/한진|韩进/.test(s)) return '한진택배';
-    if (/롯데|乐天/.test(s)) return '롯데택배';
-    if (/우체국|韩国邮政/.test(s)) return '우체국택배';
-    if (/로젠|罗珍/.test(s)) return '로젠택배';
-    return s.replace(/\s+/g, '');
+    s = String(s || '');
+    for (const [re, name] of COURIERS) if (re.test(s)) return name;
+    const k = s.split('|')[0];
+    const m = k.match(/^\s*([A-Za-z가-힣][A-Za-z0-9가-힣 .&-]{1,20}?)\s*(택배)?\s*(집화|집하|인수|인계|접수)/) || s.match(/被\s*([^\s，,。]{2,20}?)\s*揽收/);
+    return m ? m[1].trim() : '';
   }
   const krLink = (ship, tn) => `https://search.naver.com/search.naver?query=${encodeURIComponent(`${ship || '택배조회'} ${tn}`)}`;
 
   const RE = {
-    kr: /到达韩国|抵达韩国|韩国(清关|派送|配送|签收)|入境清关|进口清关|한국\s*(도착|입항|통관)|입항|수입\s*통관|국내\s*(택배|배송)|배송\s*출발|배송\s*완료|배달\s*완료|대한통운|롯데택배|한진택배|우체국\s*택배|로젠택배/,
+    // 국내 택배사가 받아 간 뒤의 기록
+    dlv: /집[화하](?!\s*(창고|센터|仓))|揽收|인수\s*완료|택배사\s*인계|배송\s*출발|배달\s*출발|배달\s*중|派送|配送中|배달\s*완료|(?<!운송\s?)배송\s*완료|已签收|签收/,
+    got: /배달\s*완료|(?<!운송\s?)배송\s*완료|已签收|签收成功/,
+    // 한국 도착·수입통관 (한국행 출항은 아직 '통관항 이동')
+    kr: /到达韩国|抵达韩国|韩国清关(?!口岸)|入境清关|进口清关|한국\s*(도착|입항|통관(?!항))|통관항\s*도착|입항|수입\s*통관|국내\s*(택배|배송)/,
     port: /清关口岸|出口清关|中国清关|通关口岸|出港|离港|起飞|装船|开船|航班|통관항|출항|(?<!우)선적|수출\s*통관/,
     pack: /出库|准备发往韩国|集包完成|已打包|출고|패킹/,
     wh: /集运仓|已入库|물류센터/,
@@ -164,12 +202,17 @@
   const CODE = { SIGN: S.WH, INBOUND: S.WH, UNPACKING: S.PROC, FORWARD_PACK_OUT: S.PACK };
   function classify(traces) {
     let st = S.CN;
-    for (const t of traces) {
+    // 택배 단어는 한국 도착보다 나중 기록이거나, 아는 국내 택배사 이름이 같이 있을 때만 믿기
+    // (기록은 최신순 — 중국 창고의 '签收' 같은 옛 기록은 제외)
+    let krIdx = -1;
+    traces.forEach((t, i) => { if (Number(t.segmentType || 0) !== 1 && RE.kr.test(String(t.info || ''))) krIdx = i; });
+    for (const [i, t] of traces.entries()) {
       const s = String(t.info || '');
       const seg = Number(t.segmentType || 0);
       const code = String(t.status || '');
-      if (RE.kr.test(s) || seg >= 4) { st = Math.max(st, S.KR); continue; }
       if (seg === 1) continue; // 중국 국내 택배 구간
+      if (RE.dlv.test(s) && (i < krIdx || COURIERS.some(([re]) => re.test(s)))) { st = Math.max(st, RE.got.test(s) ? S.DONE : S.DLV); continue; }
+      if (RE.kr.test(s) || seg >= 4) { st = Math.max(st, S.KR); continue; }
       // 창고 상태 코드가 있으면 문구보다 코드를 먼저 믿기
       if (CODE[code] != null) { st = Math.max(st, CODE[code]); continue; }
       if (seg === 3 || RE.port.test(s)) { st = Math.max(st, S.PORT); continue; }
@@ -324,7 +367,7 @@
     const list = recentOrders().map(stageOf).filter((s) => s.stage !== -1);
     const counts = {};
     list.forEach((s) => { if (s.stage != null) counts[s.stage] = (counts[s.stage] || 0) + 1; });
-    const parts = [S.KR, S.PORT, S.PACK, S.PROC, S.WH, S.CN, S.WAIT].filter((i) => counts[i]).map((i) => `${SHORT[i]} ${counts[i]}`);
+    const parts = [S.DLV, S.KR, S.PORT, S.PACK, S.PROC, S.WH, S.CN, S.WAIT].filter((i) => counts[i]).map((i) => `${SHORT[i]} ${counts[i]}`);
     const nNew = list.filter(isNew).length + boxNumbers().filter((n) => cusNew(cus[n])).length;
     fab.textContent = parts.length ? `📦 ${nNew ? `🔔${nNew} · ` : ''}${parts.join(' · ')}` : `📦 배송 정리${list.length ? ` (${list.length})` : ''}`;
   }
@@ -390,7 +433,9 @@
     const c = cache[o.sn];
     if (mode === true || !c || c.tn !== o.tn) return true;
     const age = now - c.ts;
-    if (mode === 'auto') return age > (c.stage >= S.KR ? DONE_CACHE_HOURS : AUTO_CACHE_HOURS) * 3600000;
+    // 한국 도착 이후는 드물게 — 단, 통관이 끝난 건은 곧 택배사에 넘어가니 평소처럼
+    const cleared = c.stage === S.KR && cus[c.ctn] && cus[c.ctn].step >= 3;
+    if (mode === 'auto') return age > (c.stage >= S.KR && !cleared ? DONE_CACHE_HOURS : AUTO_CACHE_HOURS) * 3600000;
     return age > CACHE_MIN * 60000;
   }
   async function runCheck(mode) {
@@ -444,7 +489,7 @@
     chips.querySelectorAll('[data-f]').forEach((c) => (c.onclick = () => { const f = c.dataset.f; filter = f === '' ? null : f === 'new' ? 'new' : Number(f); render(); }));
 
     const body = panel.querySelector('.pddt-body');
-    const order = [S.KR, S.PORT, S.PACK, S.PROC, S.WH, S.CN, S.WAIT, S.DONE];
+    const order = [S.DLV, S.KR, S.PORT, S.PACK, S.PROC, S.WH, S.CN, S.WAIT, S.DONE];
     const rowHtml = (o, s, color, inBox) => {
       const link = o.tn ? `/goods_express.html?tracking_number=${encodeURIComponent(o.tn)}&shipping_id=${encodeURIComponent(o.sid)}&order_sn=${encodeURIComponent(o.sn)}&goods_id=${encodeURIComponent(o.gid)}` : `/order.html?order_sn=${encodeURIComponent(o.sn)}`;
       const d = o.time ? new Date(o.time * 1000) : null;
@@ -455,7 +500,7 @@
           <div class="pddt-name">${esc(o.name)}${o.more ? ` <span style="color:#999;font-weight:400">외 ${o.more}개</span>` : ''}</div>
           ${o.spec ? `<div class="pddt-spec">${esc(o.spec)}</div>` : ''}
           ${s.last && !inBox ? `<div class="pddt-last">${esc(s.last)}</div>` : ''}
-          ${s.krTn ? `<div class="pddt-kr">🇰🇷 ${esc(s.krShip || '국내 택배')} ${esc(s.krTn)} <a href="${esc(krLink(s.krShip, s.krTn))}" target="_blank">국내 배송조회 ↗</a></div>` : ''}
+          ${s.krTn && !inBox ? `<div class="pddt-kr">🇰🇷 ${esc(s.krShip || '국내 택배')} ${esc(s.krTn)} <a href="${esc(krLink(s.krShip, s.krTn))}" target="_blank">국내 배송조회 ↗</a></div>` : ''}
           <div class="pddt-time">${d ? `주문 ${d.getMonth() + 1}/${d.getDate()}` : ''}${s.lastTime && !inBox ? ` · 업데이트 ${esc(s.lastTime.slice(5, 16))}` : ''}</div>
         </div>
         <a class="pddt-link" href="${esc(link)}" target="_blank">${o.tn ? '배송조회 ↗' : '주문상세 ↗'}</a>
@@ -468,7 +513,7 @@
       if (!list.length) continue;
       const ST = STAGES[i];
       html += `<div class="pddt-group"><div class="pddt-gh"><i class="pddt-dot" style="background:${ST.color}"></i>${ST.name} ${list.length} <small>${ST.desc}</small></div>`;
-      if (i >= S.PACK && i <= S.KR) {
+      if (i >= S.PACK && i <= S.DLV) {
         // 한국행으로 묶인 송장번호별로 모아서 보여주기
         const boxes = new Map();
         for (const x of list) {
@@ -482,6 +527,7 @@
           html += `<div class="pddt-box" style="border-color:${ST.color}">
             <div class="pddt-bh">📦 묶음 ${esc(key)} <small>${esc(s0.ship || '')} · ${items.length}개</small></div>
             ${CUSTOMS ? cusLine(key) : ''}
+            ${s0.krTn || s0.krShip ? `<div class="pddt-kr">🚚 ${esc(s0.krShip || '국내 택배')} ${esc(s0.krTn || '')} ${s0.krTn ? `<a href="${esc(krLink(s0.krShip, s0.krTn))}" target="_blank">국내 배송조회 ↗</a>` : ''}</div>` : ''}
             ${s0.last ? `<div class="pddt-last">${esc(s0.last)}${s0.lastTime ? ` <span class="pddt-time">· ${esc(s0.lastTime.slice(5, 16))}</span>` : ''}</div>` : ''}
             ${items.map(({ o, s }) => rowHtml(o, s, ST.color, true)).join('')}
           </div>`;
