@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         핀둬둬 배송 정리
 // @namespace    somo.pdd.delivery
-// @version      1.8
+// @version      1.9
 // @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
 // @match        https://mobile.yangkeduo.com/orders.html*
 // @match        https://mobile.pinduoduo.com/orders.html*
@@ -279,8 +279,21 @@
     let step = steps.findIndex((x) => x.cur);
     const arr = steps[0] && (steps[0].done || (step > 0)) ? steps[0].sub : '';
     const cls = (String(card.className).match(/\bst3-(?!band|name|track|step|dot|label|sub|id|k|body|form|field)[a-z-]+/) || [''])[0];
-    return { name: tx(d.querySelector('.st3-name')), step, cls, arr, date: tx(d.querySelector('.ec-date')), pill: tx(d.querySelector('.ec-pill')) };
+    // 국제우편(EMS 등)이면 우체국 진행 내역의 가장 최근 기록도 가져오기
+    const post = !!d.querySelector('.ems-result');
+    const day0 = d.querySelector('.rv-tl4-day');
+    const row0 = day0 && day0.querySelector('.rv-tl4-row');
+    let ev = '', evTime = '';
+    if (row0) {
+      ev = [tx(row0.querySelector('.rv-tl4-title')), tx(row0.querySelector('.rv-tl4-place'))].filter(Boolean).join(' · ');
+      evTime = [(tx(day0.querySelector('.rv-tl4-date')).match(/\d+월\s*\d+일/) || [''])[0], tx(row0.querySelector('.rv-tl4-time'))].filter(Boolean).join(' ');
+    }
+    const got = post && /배달\s*완료|수령/.test(ev);
+    return { name: tx(d.querySelector('.st3-name')), step, cls, arr, date: tx(d.querySelector('.ec-date')), pill: tx(d.querySelector('.ec-pill')), post, ev, evTime, got };
   }
+  // 국제우편 번호(예: LP437583946CN, EZ819781402CN) — 한국에선 같은 번호로 우체국이 배달
+  const isPostNo = (n) => /^[A-Z]{2}\d{9}[A-Z]{2}$/.test(String(n || ''));
+  const postHandedOver = (n) => { const c = cus[n]; return !!(c && (c.post || isPostNo(n)) && c.step >= 3); };
   // 통관 단계: 0 도착 전 / 1 통관중 / 2 확인필요 / 3 통관완료
   const cusArrived = (c) => !!(c && c.step >= 1);
   const cusColor = (c) => (!c || !c.name ? '#999' : c.step >= 3 ? '#2e7d32' : c.step === 2 ? '#e53935' : c.step === 1 ? '#1e88e5' : '#888');
@@ -309,7 +322,8 @@
     const todo = boxNumbers().filter((n) => {
       const c = cus[n];
       if (mode === true || !c) return true;
-      const lim = c.step >= 3 ? 12 * 60 : mode === 'auto' ? CUSTOMS_MIN : Math.min(CUSTOMS_MIN, CACHE_MIN);
+      // 통관완료 건은 드물게 — 단, 우체국이 배달 중인 국제우편은 배달 완료까지 계속
+      const lim = c.step >= 3 && !(postHandedOver(n) && !c.got) ? 12 * 60 : mode === 'auto' ? CUSTOMS_MIN : Math.min(CUSTOMS_MIN, CACHE_MIN);
       return now - c.ts > lim * 60000;
     });
     let i = 0;
@@ -332,7 +346,8 @@
     if (!c) return `<div class="pddt-cus" style="color:#999">🛃 통관 정보 조회 전 ${link}</div>`;
     const name = c.name || '통관알리미에 아직 정보 없음';
     const extra = [c.arr && c.step >= 1 ? `입항 ${c.arr}` : '', c.date ? (c.step >= 3 ? c.date : `예상 ${c.date}`) : ''].filter(Boolean).join(' · ');
-    return `<div class="pddt-cus" style="color:${cusColor(c)}">${cusNew(c) ? '🔔 ' : ''}🛃 ${esc(name)}${extra ? ` <span class="pddt-time">· ${esc(extra)}</span>` : ''} ${link}</div>`;
+    const postLine = c.post && c.ev && c.step >= 3 ? `<div class="pddt-kr">📮 우체국 ${esc(c.ev)}${c.evTime ? ` <span class="pddt-time">· ${esc(c.evTime)}</span>` : ''}</div>` : '';
+    return `<div class="pddt-cus" style="color:${cusColor(c)}">${cusNew(c) ? '🔔 ' : ''}🛃 ${esc(name)}${extra ? ` <span class="pddt-time">· ${esc(extra)}</span>` : ''} ${link}</div>${postLine}`;
   }
 
   // ===== 화면 =====
@@ -413,7 +428,12 @@
     if (b !== null) return { stage: b };
     const c = cache[o.sn];
     if (!c) return { stage: null };
-    if (c.stage < S.KR && c.ctn && c.ctn !== o.tn && cusArrived(cus[c.ctn])) return Object.assign({}, c, { stage: S.KR });
+    const box = c.ctn && c.ctn !== o.tn ? c.ctn : '';
+    // 국제우편 묶음: 통관이 끝나면 우체국이 같은 번호로 배달 (핀둬둬 기록이 늦게 올라와도 단계 반영)
+    if (box && c.stage < S.DLV && postHandedOver(box)) {
+      return Object.assign({}, c, { stage: cus[box].got ? S.DONE : S.DLV, krShip: c.krShip || '우체국택배', krTn: c.krTn || box });
+    }
+    if (box && c.stage < S.KR && cusArrived(cus[box])) return Object.assign({}, c, { stage: S.KR });
     return c;
   }
 
