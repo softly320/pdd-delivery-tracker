@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         핀둬둬 배송 정리
 // @namespace    somo.pdd.delivery
-// @version      1.9
+// @version      1.10
 // @description  핀둬둬 주문목록에서 버튼 하나로 모든 주문의 배송 단계를 표로 정리
 // @match        https://mobile.yangkeduo.com/orders.html*
 // @match        https://mobile.pinduoduo.com/orders.html*
@@ -211,11 +211,20 @@
   function courierName(s) {
     s = String(s || '');
     for (const [re, name] of COURIERS) if (re.test(s)) return name;
+    // 국제우편은 "우편 분류 센터 집화" 처럼 시설 이름만 나옴 → 우체국 (이름 찾기에만 씀)
+    if (/우편\s*(분류|집중|물류)|우편집중국|邮政(分拣|处理)/.test(s)) return '우체국택배';
     const k = s.split('|')[0];
     const m = k.match(/^\s*([A-Za-z가-힣][A-Za-z0-9가-힣 .&-]{1,20}?)\s*(택배)?\s*(집화|집하|인수|인계|접수)/) || s.match(/被\s*([^\s，,。]{2,20}?)\s*揽收/);
     return m ? m[1].trim() : '';
   }
-  const krLink = (ship, tn) => `https://search.naver.com/search.naver?query=${encodeURIComponent(`${ship || '택배조회'} ${tn}`)}`;
+  const shipName = (ship) => courierName(ship) || ship || '';
+  function krLink(ship, tn) {
+    tn = String(tn || '').trim();
+    // 국제우편 번호(LP…CN, EZ…CN 등)는 우체국 국제우편 조회로 바로
+    if (/^[A-Z]{2}\d{9}[A-Z]{2}$/.test(tn)) return `https://service.epost.go.kr/trace.RetrieveEmsRigiTraceList.comm?POST_CODE=${encodeURIComponent(tn)}&displayHeader=N`;
+    if (shipName(ship) === '우체국택배' && /^\d{13}$/.test(tn)) return `https://service.epost.go.kr/trace.RetrieveDomRigiTraceList.comm?sid1=${encodeURIComponent(tn)}&displayHeader=N`;
+    return `https://search.naver.com/search.naver?query=${encodeURIComponent(`${shipName(ship) || '택배조회'} ${tn}`)}`;
+  }
 
   const RE = {
     // 국내 택배사가 받아 간 뒤의 기록
@@ -600,7 +609,7 @@
           <div class="pddt-name">${esc(o.name)}${o.more ? ` <span style="color:#999;font-weight:400">외 ${o.more}개</span>` : ''}</div>
           ${o.spec ? `<div class="pddt-spec">${esc(o.spec)}</div>` : ''}
           ${s.last && !inBox ? `<div class="pddt-last">${esc(s.last)}</div>` : ''}
-          ${s.krTn && !inBox ? `<div class="pddt-kr">🇰🇷 ${esc(s.krShip || '국내 택배')} ${esc(s.krTn)} <a href="${esc(krLink(s.krShip, s.krTn))}" target="_blank">국내 배송조회 ↗</a></div>` : ''}
+          ${s.krTn && !inBox ? `<div class="pddt-kr">🇰🇷 ${esc(shipName(s.krShip) || '국내 택배')} ${esc(s.krTn)} <a href="${esc(krLink(s.krShip, s.krTn))}" target="_blank">국내 배송조회 ↗</a></div>` : ''}
           <div class="pddt-time">${d ? `주문 ${d.getMonth() + 1}/${d.getDate()}` : ''}${s.lastTime && !inBox ? ` · 업데이트 ${esc(s.lastTime.slice(5, 16))}` : ''}</div>
         </div>
         <div class="pddt-side">
@@ -630,7 +639,7 @@
           html += `<div class="pddt-box" style="border-color:${ST.color}">
             <div class="pddt-bh">📦 묶음 ${esc(key)} <small>${esc(s0.ship || '')} · ${items.length}개</small><button class="pddt-re" data-re="${esc(items.map((x) => x.o.sn).join(','))}" data-box="${esc(key)}" title="이 묶음만 다시 조회(통관 상태 포함)"${running ? ' disabled' : ''}>↻ 묶음 새로 조회</button></div>
             ${CUSTOMS ? cusLine(key) : ''}
-            ${s0.krTn || s0.krShip ? `<div class="pddt-kr">🚚 ${esc(s0.krShip || '국내 택배')} ${esc(s0.krTn || '')} ${s0.krTn ? `<a href="${esc(krLink(s0.krShip, s0.krTn))}" target="_blank">국내 배송조회 ↗</a>` : ''}</div>` : ''}
+            ${s0.krTn || s0.krShip ? `<div class="pddt-kr">🚚 ${esc(shipName(s0.krShip) || '국내 택배')} ${esc(s0.krTn || '')} ${s0.krTn ? `<a href="${esc(krLink(s0.krShip, s0.krTn))}" target="_blank">국내 배송조회 ↗</a>` : ''}</div>` : ''}
             ${s0.last ? `<div class="pddt-last">${esc(s0.last)}${s0.lastTime ? ` <span class="pddt-time">· ${esc(s0.lastTime.slice(5, 16))}</span>` : ''}</div>` : ''}
             ${items.map(({ o, s }) => rowHtml(o, s, ST.color, true)).join('')}
           </div>`;
